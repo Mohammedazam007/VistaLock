@@ -5,3 +5,4 @@ pydantic>=2
 httpx
 pytest
 pyjwt>=2.7
+python-dotenv>=1.0

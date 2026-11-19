@@ -21,5 +21,31 @@ services:
       timeout: 3s
       retries: 10
 
+  api:
+    build:
+      context: ./backend
+    container_name: vistalock-api
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-gatesense}:${POSTGRES_PASSWORD:-gatesense_dev}@db:5432/${POSTGRES_DB:-vistalock}
+      SECRET_KEY: ${SECRET_KEY:-dev-secret-change-me}
+      CV_API_KEY: ${CV_API_KEY:-dev-cv-key}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  dashboard:
+    build:
+      context: ./dashboard
+    container_name: vistalock-dashboard
+    restart: unless-stopped
+    ports:
+      - "5173:80"
+    depends_on:
+      - api
+
 volumes:
   pgdata:

@@ -5,6 +5,7 @@ __pycache__/
 node_modules/
 dist/
 *.pt
+!cv/models/best.pt
 *.onnx
 data/videos/
 data/plate_crops/
@@ -16,6 +17,7 @@ venv/
 cv/output/
 cv/models/*.jpg
 cv/*.mp4
+!cv/video2.mp4
 
 # Python cache and test artifacts
 *.pyo
