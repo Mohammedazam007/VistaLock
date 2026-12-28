@@ -1,0 +1,12 @@
+*
+!Dockerfile
+!worker-requirements.txt
+!*.py
+!models/
+models/*
+!models/best.pt
+!ocr/
+ocr/*
+!ocr/english_g2.pth
+!ocr/craft_mlt_25k.pth
+!ocr/.gitignore

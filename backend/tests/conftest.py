@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 _TEST_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _TEST_PORT = 5432
 _TEST_DATABASE = "gs_api_test"
+_TEST_SECRET_KEY = "VistaLock-test-secret-key-with-more-than-32-bytes"
+_TEST_CV_KEY = "VistaLock-test-cv-key-for-isolated-suite"
 
 
 def _validated_test_database_url():
@@ -48,6 +50,8 @@ def _validated_test_database_url():
 # Must be validated before importing the app or opening any DB connection.
 TEST_DB = _validated_test_database_url()
 os.environ["DATABASE_URL"] = TEST_DB
+os.environ["SECRET_KEY"] = _TEST_SECRET_KEY
+os.environ["CV_API_KEY"] = _TEST_CV_KEY
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import psycopg
@@ -57,6 +61,7 @@ from psycopg.rows import dict_row
 
 from app.auth import create_token, hash_password
 from app.main import app
+from app.initialize import migrate
 
 DB_DIR = pathlib.Path(__file__).resolve().parents[2] / "db"
 SCHEMA = DB_DIR / "schema.sql"
@@ -75,7 +80,7 @@ RESIDENT_ID = "a0000000-0000-0000-0000-000000000003"
 OTHER_ADMIN_ID = "a0000000-0000-0000-0000-000000000004"
 PASSWORD = "test-password"
 PASSWORD_HASH = hash_password(PASSWORD)   # hashed once: scrypt is deliberately slow
-CV_KEY = "dev-cv-key"
+CV_KEY = _TEST_CV_KEY
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -89,8 +94,9 @@ def schema():
         if actual_database != _TEST_DATABASE:
             raise RuntimeError("Connected database is not the approved isolated test database.")
         c.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public;")
-        c.execute(SCHEMA.read_text())
-        c.execute(USERS_MIGRATION.read_text())
+        c.execute(SCHEMA.read_text(encoding="utf-8-sig"))
+        c.execute(USERS_MIGRATION.read_text(encoding="utf-8-sig"))
+        migrate(c)
 
 
 @pytest.fixture(autouse=True)

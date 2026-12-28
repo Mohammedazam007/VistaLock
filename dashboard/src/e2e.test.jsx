@@ -13,14 +13,17 @@ async function signIn(email, password) {
   const user = userEvent.setup()
   render(<App />)
   await user.type(await screen.findByLabelText(/email/i), email)
-  await user.type(screen.getByLabelText(/password/i), password)
+  await user.type(screen.getByLabelText(/^password$/i), password)
   await user.click(screen.getByRole('button', { name: /sign in/i }))
   return user
 }
 
 const tabNames = () => screen.getAllByRole('button').map((b) => b.textContent)
 
-beforeEach(() => setToken(null))   // clears the in-memory token AND sessionStorage
+beforeEach(() => {
+  history.replaceState(null, '', '/')
+  setToken(null)
+})   // clears the in-memory token AND sessionStorage
 
 describe('login', () => {
   it('shows an error for a wrong password and stays on the login screen', async () => {
@@ -74,6 +77,14 @@ describe('admin / security view', () => {
     }
   })
 
+  it('shows the latest gate history and switches the reporting window', async () => {
+    const user = await signIn('admin@sunrise.test', 'admin123')
+    const range = await screen.findByRole('combobox', { name: 'Overview period' })
+    expect(await screen.findAllByLabelText(/entries, .* exits/)).toHaveLength(7)
+    await user.selectOptions(range, '14')
+    expect(await screen.findAllByLabelText(/entries, .* exits/)).toHaveLength(14)
+  })
+
   it('only admins get the "Register a vehicle" form', async () => {
     const guard = await signIn('guard@sunrise.test', 'guard123')
     await guard.click(await screen.findByRole('button', { name: 'Vehicles' }))
@@ -92,6 +103,49 @@ describe('resident view', () => {
 
     await user.type(screen.getByLabelText(/vehicle number/i), 'KA05 MM 7777')
     await user.click(screen.getByRole('button', { name: /approve/i }))
+    expect(await screen.findByRole('status')).toHaveProperty('textContent', 'Pass approved for KA 05 MM 7777.')
     expect(await screen.findAllByText('KA 05 MM 7777')).not.toHaveLength(0)
+  })
+})
+
+
+// Extra write tests only run against the disposable Compose service.
+describe.runIf(process.env.VISTALOCK_TEST_WRITES === 'true' && process.env.GATESENSE_API === 'http://db:8000')('gate operations', () => {
+  it('registers a vehicle, edits its owner, records entry and exit, and attributes the decision', async () => {
+    // jsdom does not implement the native dialog's modal presentation.
+    const nativeShow = HTMLDialogElement.prototype.showModal
+    if (!nativeShow) HTMLDialogElement.prototype.showModal = function () { this.open = true }
+    try {
+      const user = await signIn('admin@sunrise.test', 'admin123')
+      await user.click(await screen.findByRole('button', { name: 'Vehicles' }))
+      await user.type(await screen.findByLabelText('Vehicle number'), 'KA09AB4567')
+      await user.type(screen.getByLabelText('Owner'), 'Test Owner')
+      await user.click(screen.getByRole('button', { name: 'Register' }))
+      const row = (await screen.findByText('KA 09 AB 4567')).closest('tr')
+      await user.click(within(row).getByRole('button', { name: 'Edit' }))
+      await user.clear(screen.getByLabelText('Owner'))
+      await user.type(screen.getByLabelText('Owner'), 'Updated Owner')
+      await user.click(screen.getByRole('button', { name: 'Save changes' }))
+      expect(await screen.findByText('Updated Owner')).toBeTruthy()
+
+      await user.click(screen.getByRole('button', { name: 'Overview' }))
+      await screen.findByText('Currently inside')
+      for (const gate of ['Main Entry', 'Main Exit']) {
+        await user.click(screen.getByRole('button', { name: 'Record plate' }))
+        const dialog = within(await screen.findByRole('dialog'))
+        const option = await dialog.findByRole('option', { name: new RegExp(gate) })
+        await user.selectOptions(dialog.getByRole('combobox'), option)
+        await user.type(dialog.getByLabelText('Vehicle number'), 'KA09AB4567')
+        await user.click(dialog.getByRole('button', { name: 'Record and check access' }))
+        expect(await dialog.findByText('allow')).toBeTruthy()
+        await user.click(dialog.getByRole('button', { name: 'Done' }))
+        await screen.findByText('TS 09 AB 1234')
+        expect(Boolean(screen.queryByText('KA 09 AB 4567'))).toBe(gate === 'Main Entry')
+      }
+      await user.click(screen.getByRole('button', { name: 'Decisions' }))
+      expect(await screen.findAllByText('admin@sunrise.test')).toHaveLength(2)
+    } finally {
+      if (!nativeShow) delete HTMLDialogElement.prototype.showModal
+    }
   })
 })

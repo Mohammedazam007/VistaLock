@@ -4,9 +4,9 @@ import { usePolling } from '../hooks.js'
 import { Card, ErrorBox } from './ui.jsx'
 
 // Peak hours: entries per hour of day (site timezone), drawn as plain SVG bars.
-export default function Analytics({ user }) {
+export default function Analytics({ user, revision }) {
   const [days, setDays] = useState(30)
-  const { data, error } = usePolling(() => api(`/sites/${user.site_id}/analytics/hourly?days=${days}`), 0, [days])
+  const { data, error } = usePolling(() => api(`/sites/${user.site_id}/analytics/hourly?days=${days}`), 0, [days, revision])
   const hours = data?.hours || []
   const max = Math.max(1, ...hours.map((h) => h.entries))
   const total = hours.reduce((a, h) => a + h.entries, 0)

@@ -4,7 +4,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
 import os
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional
 from uuid import UUID
 
@@ -16,7 +16,8 @@ from .auth import (DUMMY_HASH, check_site, create_token, current_user, require_c
                    verify_password)
 from .db import get_conn, pool
 from .decision import GateNotFound, process_detection
-from .models import DetectionIn, LoginIn, PassIn, VehicleIn, normalize_plate
+from .models import DetectionIn, LoginIn, ManualReadIn, PassIn, VehicleIn, normalize_plate
+from .video_jobs import VideoQueue, router as video_router
 
 STAFF = ("admin", "security")
 
@@ -24,11 +25,16 @@ STAFF = ("admin", "security")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     pool.open()
-    yield
-    pool.close()
+    try:
+        async with VideoQueue() as videos:
+            app.state.videos = videos
+            yield
+    finally:
+        pool.close()
 
 
 app = FastAPI(title="VistaLock API", version="0.2.0", lifespan=lifespan)
+app.include_router(video_router)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","),
@@ -77,6 +83,57 @@ def post_detection(d: DetectionIn, conn=Depends(get_conn)):
 
 
 # ---- Dashboard reads (admin / security) -----------------------------------------------------
+@app.get("/sites/{site_id}/gates")
+def gates(site_id: UUID, user=Depends(current_user), conn=Depends(get_conn)):
+    check_site(user, site_id, *STAFF)
+    return conn.execute("SELECT id, name, direction FROM gates WHERE site_id = %s ORDER BY name",
+                        (site_id,)).fetchall()
+
+
+@app.post("/sites/{site_id}/manual-reads")
+def record_plate(site_id: UUID, body: ManualReadIn, user=Depends(current_user), conn=Depends(get_conn)):
+    """A staff observation follows the same access rules as a camera read."""
+    check_site(user, site_id, *STAFF)
+    try:
+        result = process_detection(conn, site_id, body.gate_id, body.plate, None, datetime.now(timezone.utc))
+    except GateNotFound as e:
+        raise HTTPException(404, str(e))
+    if result.get("log_id"):
+        conn.execute("""UPDATE access_logs SET operator_id = %s, operator_email = %s
+                        WHERE site_id = %s AND id = %s""",
+                     (user["id"], user["email"], site_id, result["log_id"]))
+    return result
+
+
+@app.get("/sites/{site_id}/traffic")
+def traffic(site_id: UUID, days: int = Query(7, ge=1, le=90), latest: bool = False,
+            user=Depends(current_user), conn=Depends(get_conn)):
+    """Daily movements and denials including empty dates in the site's calendar."""
+    check_site(user, site_id, *STAFF)
+    return conn.execute(
+        """WITH bounds AS (
+               SELECT timezone AS tz,
+                   (coalesce(
+                     CASE WHEN %(latest)s THEN (
+                        SELECT max(captured_at) FROM access_logs WHERE site_id = %(site)s AND captured_at <= now()
+                     ) END, now()
+                   ) AT TIME ZONE timezone)::date AS end_day
+               FROM sites WHERE id = %(site)s
+           ), calendar AS (
+               SELECT end_day - i AS day, tz FROM bounds, generate_series(0, %(days)s - 1) i
+           )
+           SELECT c.day,
+              count(*) FILTER (WHERE a.direction = 'entry' AND a.visit_id IS NOT NULL) AS entries,
+              count(*) FILTER (WHERE a.direction = 'exit' AND a.visit_id IS NOT NULL) AS exits,
+              count(*) FILTER (WHERE a.decision = 'allow') AS allowed,
+              count(*) FILTER (WHERE a.decision = 'flag') AS flagged,
+              count(*) FILTER (WHERE a.decision = 'deny') AS denied
+           FROM calendar c LEFT JOIN access_logs a ON a.site_id = %(site)s
+              AND a.captured_at >= (c.day::timestamp AT TIME ZONE c.tz)
+              AND a.captured_at < ((c.day + 1)::timestamp AT TIME ZONE c.tz)
+           GROUP BY c.day ORDER BY c.day""", {"site": site_id, "days": days, "latest": latest}).fetchall()
+
+
 @app.get("/sites/{site_id}/summary")
 def summary(site_id: UUID, user=Depends(current_user), conn=Depends(get_conn)):
     check_site(user, site_id, *STAFF)
@@ -145,8 +202,10 @@ def access_logs(site_id: UUID, limit: int = Query(100, ge=1, le=1000),
                 user=Depends(current_user), conn=Depends(get_conn)):
     check_site(user, site_id, *STAFF)
     return conn.execute(
-        """SELECT id, gate_id, plate, direction, decision, reason, confidence, captured_at
-           FROM access_logs WHERE site_id = %s ORDER BY captured_at DESC LIMIT %s""",
+        """SELECT a.id, a.gate_id, g.name AS gate_name, a.plate, a.direction, a.decision, a.reason,
+                  a.confidence, a.captured_at, a.operator_email, a.video_job_id
+           FROM access_logs a JOIN gates g ON g.id = a.gate_id AND g.site_id = a.site_id
+           WHERE a.site_id = %s ORDER BY a.captured_at DESC LIMIT %s""",
         (site_id, limit)).fetchall()
 
 
@@ -160,8 +219,8 @@ def overstays(site_id: UUID, user=Depends(current_user), conn=Depends(get_conn))
            FROM visits v
            JOIN LATERAL (SELECT valid_until FROM visitor_passes p
                          WHERE p.site_id = v.site_id AND p.plate = v.plate
-                           AND p.status = 'active' AND p.valid_from <= v.entry_time
-                         ORDER BY valid_until DESC LIMIT 1) p ON TRUE
+                           AND v.entry_time BETWEEN p.valid_from AND p.valid_until
+                         ORDER BY (p.status = 'active') DESC, p.valid_until DESC LIMIT 1) p ON TRUE
            WHERE v.site_id = %s AND v.status = 'open' AND v.access_category = 'visitor'
              AND p.valid_until < now()
            ORDER BY overdue_seconds DESC""",
@@ -193,6 +252,22 @@ def add_vehicle(site_id: UUID, v: VehicleIn, user=Depends(current_user), conn=De
             (site_id, v.plate, v.owner_name, v.role, v.unit)).fetchone()
     except psycopg.errors.UniqueViolation:
         raise HTTPException(409, "vehicle already registered for this site")
+
+
+@app.put("/sites/{site_id}/vehicles/{vehicle_id}")
+def edit_vehicle(site_id: UUID, vehicle_id: UUID, v: VehicleIn,
+                 user=Depends(current_user), conn=Depends(get_conn)):
+    check_site(user, site_id, "admin")
+    try:
+        row = conn.execute(
+            """UPDATE vehicles SET plate = %s, owner_name = %s, role = %s, unit = %s
+               WHERE id = %s AND site_id = %s RETURNING *""",
+            (v.plate, v.owner_name, v.role, v.unit, vehicle_id, site_id)).fetchone()
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(409, "vehicle already registered for this site")
+    if not row:
+        raise HTTPException(404, "vehicle not found")
+    return row
 
 
 @app.get("/sites/{site_id}/vehicles")

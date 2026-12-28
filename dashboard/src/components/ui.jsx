@@ -15,7 +15,7 @@ export function Badge({ children, kind }) {
   return <span className={`badge badge-${color}`}>{String(children).replace(/_/g, ' ')}</span>
 }
 
-export const ErrorBox = ({ msg }) => (msg ? <div className="error">{msg}</div> : null)
+export const ErrorBox = ({ msg }) => (msg ? <div className="error" role="alert">{msg}</div> : null)
 
 export const Empty = ({ children }) => <p className="empty">{children}</p>
 

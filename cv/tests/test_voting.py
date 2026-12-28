@@ -42,6 +42,46 @@ def test_tick_closes_session_without_new_reads():
     assert v.tick(3.0).plate == "TS09AB1234"
 
 
+def test_inactive_tracks_drop_all_crop_keys_even_when_the_vote_is_rejected():
+    manager = TrackVoteManager(min_votes=2)
+    manager.add(1, "TS09AB1234", 0.9, 0)
+    assert manager.needs_crop(1, "TS09AB1234")
+    assert manager.tick(3) == []
+    assert not manager.needs_crop(1, "TS09AB1234")
+
+
+def test_live_waiting_vehicle_is_reported_once_without_leaving_the_frame():
+    manager = TrackVoteManager(live=True, gap=2)
+    assert manager.add(1, "TS09AB1234", 0.9, 0) == []
+    assert manager.add(1, "TS09AB1234", 0.9, 1) == []
+    result, = manager.add(1, "TS09AB1234", 0.9, 2)
+    assert result.plate == "TS09AB1234"
+    assert result.votes == 3
+    assert not manager.needs_crop(1, "TS09AB1234")
+    for i in range(3, 40):
+        assert manager.add(1, "TS09AB1234", 0.9, i) == []
+    assert manager.tick(45) == []
+    manager.add(1, "TS09AB1234", 0.9, 46)
+    manager.add(1, "TS09AB1234", 0.9, 47)
+    assert len(manager.flush()) == 1
+
+
+def test_live_early_report_requires_strong_exact_consensus():
+    manager = TrackVoteManager(live=True, gap=2)
+    for t, digit in enumerate("44455"):
+        assert manager.add(1, f"TS09AB123{digit}", 0.9, t * 0.5) == []
+
+
+def test_long_stationary_session_keeps_consensus_and_boundaries():
+    voter = PlateVoter()
+    for i in range(1000):
+        voter.add("TS09AB1234", 0.8, i)
+    result = voter.flush()
+    assert result.votes == result.n_reads == 1000
+    assert (result.first_seen, result.last_seen) == (0, 999)
+    assert not voter.plates
+
+
 def test_track_vote_manager_finalizes_repeated_identical_reads():
     manager = TrackVoteManager(min_votes=2)
     manager.add(12, "TS07JH0122", 0.40, 3.00)

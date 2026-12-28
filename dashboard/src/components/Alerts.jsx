@@ -4,11 +4,11 @@ import { fmtDate, fmtTime, prettyPlate } from '../format.js'
 import { usePolling } from '../hooks.js'
 import { Badge, Card, Empty, ErrorBox } from './ui.jsx'
 
-export default function Alerts({ user }) {
+export default function Alerts({ user, revision }) {
   const [resolved, setResolved] = useState(false)
   const [err, setErr] = useState('')
   const { data, error, reload } = usePolling(
-    () => api(`/sites/${user.site_id}/alerts?resolved=${resolved}`), 5000, [resolved])
+    () => api(`/sites/${user.site_id}/alerts?resolved=${resolved}`), 5000, [resolved, revision])
 
   async function resolve(id) {
     setErr('')

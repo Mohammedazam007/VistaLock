@@ -18,14 +18,20 @@ from .db import get_conn
 
 log = logging.getLogger("gatesense.auth")
 
-_DEFAULT_SECRET = "dev-secret-change-me"
+_DEFAULT_SECRET = "vistalock-local-dev-secret-change-before-deploy-32bytes"
+_LEGACY_DEFAULT_SECRET = "dev-secret-change-me"
 _DEFAULT_CV_KEY = "dev-cv-key"
 SECRET_KEY = os.getenv("SECRET_KEY", _DEFAULT_SECRET)
 CV_API_KEY = os.getenv("CV_API_KEY", _DEFAULT_CV_KEY)
 TOKEN_HOURS = 12
 
-if SECRET_KEY == _DEFAULT_SECRET or CV_API_KEY == _DEFAULT_CV_KEY:
-    log.warning("Using default SECRET_KEY / CV_API_KEY. Fine for a laptop demo, never for a real deployment.")
+if (
+    SECRET_KEY in {_DEFAULT_SECRET, _LEGACY_DEFAULT_SECRET}
+    or len(SECRET_KEY.encode("utf-8")) < 32
+    or CV_API_KEY == _DEFAULT_CV_KEY
+    or len(CV_API_KEY.encode("utf-8")) < 32
+):
+    log.warning("Using a default or short SECRET_KEY / CV_API_KEY. Fine for a laptop demo, never for a real deployment.")
 
 _bearer = HTTPBearer(auto_error=False)
 
@@ -73,7 +79,7 @@ def current_user(creds: HTTPAuthorizationCredentials = Depends(_bearer), conn=De
 
 
 def require_cv_key(x_api_key: str = Header(default="")):
-    if not hmac.compare_digest(x_api_key.encode(), CV_API_KEY.encode()):
+    if not CV_API_KEY or not hmac.compare_digest(x_api_key.encode(), CV_API_KEY.encode()):
         raise HTTPException(401, "invalid API key")
 
 

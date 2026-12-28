@@ -25,12 +25,12 @@ def _alert(conn, site_id, plate, alert_type, visit_id=None):
 
 
 def _log(conn, site_id, gate_id, plate, direction, decision, reason, confidence, visit_id, captured_at):
-    conn.execute(
+    return conn.execute(
         """INSERT INTO access_logs
            (site_id, gate_id, plate, direction, decision, reason, confidence, visit_id, captured_at)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id""",
         (site_id, gate_id, plate, direction, decision, reason, confidence, visit_id, captured_at),
-    )
+    ).fetchone()["id"]
 
 
 def _open_visit(conn, site_id, plate):
@@ -79,17 +79,32 @@ def process_detection(conn, site_id, gate_id, plate, confidence, captured_at,
             "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{site_id}:{plate}",)
         )
 
-        # Debounce: same plate at the same gate within N seconds is the same vehicle event.
+        # Only debounce consecutive reads. A trip through the opposite gate in
+        # between means this is a new movement, even within the debounce window.
         prior = conn.execute(
-            """SELECT decision, reason, direction, visit_id FROM access_logs
-               WHERE site_id = %s AND gate_id = %s AND plate = %s
-                 AND captured_at BETWEEN %s::timestamptz - make_interval(secs => %s)
-                                     AND %s::timestamptz + make_interval(secs => %s)
-               ORDER BY captured_at DESC LIMIT 1""",
-            (site_id, gate_id, plate, captured_at, debounce, captured_at, debounce),
+            """SELECT gate_id, captured_at, decision, reason, direction, visit_id
+               FROM access_logs WHERE site_id = %s AND plate = %s
+               ORDER BY captured_at DESC, created_at DESC LIMIT 1""",
+            (site_id, plate),
         ).fetchone()
         if prior:
-            return {"plate": plate, "duplicate": True, **prior, "alerts": []}
+            elapsed = (captured_at - prior["captured_at"]).total_seconds()
+            # Delayed uploads must never close or replace a newer visit, nor
+            # reopen a visit that a later exit has already closed.
+            if elapsed < 0:
+                return {"plate": plate, "duplicate": False, "decision": "ignore",
+                        "reason": "out_of_order", "direction": gate["direction"],
+                        "visit_id": None, "alerts": []}
+            repeat = str(prior["gate_id"]) == str(gate_id) and elapsed <= debounce
+            if repeat and prior["direction"] == "entry":
+                # A guard may approve a visitor or block a vehicle between
+                # two reads. Do not replay an obsolete permission decision.
+                allowed = _entry_access(conn, site_id, plate, captured_at)[0]
+                repeat = allowed == (prior["decision"] != "deny")
+            if repeat:
+                return {"plate": plate, "duplicate": True, "decision": prior["decision"],
+                        "reason": prior["reason"], "direction": prior["direction"],
+                        "visit_id": prior["visit_id"], "alerts": []}
 
         open_v = _open_visit(conn, site_id, plate)
         direction = gate["direction"]
@@ -128,10 +143,12 @@ def process_detection(conn, site_id, gate_id, plate, confidence, captured_at,
                 decision = "allow"
                 reason = _EXIT_REASON.get(open_v["access_category"], "valid_pass")
                 if open_v["access_category"] == "visitor":
+                    # Revoking future access must not erase the deadline of an
+                    # existing visit. Match only passes that covered its entry.
                     p = conn.execute(
                         """SELECT valid_until FROM visitor_passes
-                           WHERE site_id = %s AND plate = %s AND status = 'active' AND valid_from <= %s
-                           ORDER BY valid_until DESC LIMIT 1""",
+                           WHERE site_id = %s AND plate = %s AND %s BETWEEN valid_from AND valid_until
+                           ORDER BY (status = 'active') DESC, valid_until DESC LIMIT 1""",
                         (site_id, plate, open_v["entry_time"]),
                     ).fetchone()
                     if p and exit_time > p["valid_until"]:
@@ -142,6 +159,6 @@ def process_detection(conn, site_id, gate_id, plate, confidence, captured_at,
                 _alert(conn, site_id, plate, "exit_without_entry")
                 alerts.append("exit_without_entry")
 
-        _log(conn, site_id, gate_id, plate, direction, decision, reason, confidence, visit_id, captured_at)
-        return {"plate": plate, "duplicate": False, "decision": decision, "reason": reason,
+        log_id = _log(conn, site_id, gate_id, plate, direction, decision, reason, confidence, visit_id, captured_at)
+        return {"log_id": log_id, "plate": plate, "duplicate": False, "decision": decision, "reason": reason,
                 "direction": direction, "visit_id": visit_id, "alerts": alerts}

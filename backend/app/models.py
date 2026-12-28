@@ -38,6 +38,13 @@ class DetectionIn(BaseModel):
     _tz = field_validator("captured_at")(_require_tz)
 
 
+class ManualReadIn(BaseModel):
+    gate_id: UUID
+    plate: str
+
+    _plate = field_validator("plate")(_clean_plate)
+
+
 class VehicleIn(BaseModel):
     plate: str
     owner_name: Optional[str] = None

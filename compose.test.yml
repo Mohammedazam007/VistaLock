@@ -1,0 +1,52 @@
+# Disposable integration stack. No host ports or persistent data volumes.
+name: vistalock-checks
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: gs_api_test
+      POSTGRES_PASSWORD: local-test
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "gs_api_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: ./backend
+    depends_on:
+      db:
+        condition: service_healthy
+    # Share only this disposable database's loopback for the guarded pytest fixture.
+    network_mode: service:db
+    environment:
+      TEST_DATABASE_URL: postgresql://postgres:local-test@127.0.0.1:5432/gs_api_test
+      DATABASE_URL: postgresql://postgres:local-test@127.0.0.1:5432/postgres
+      CV_API_KEY: isolated-local-gate-test-key-000000000
+      SECRET_KEY: isolated-local-session-test-key-000000
+      API_BASE_URL: http://127.0.0.1:8000
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./backend/tests:/app/tests:ro
+      - ./db:/db:ro
+      - ./cv:/cv:ro
+    command: ["python", "-u", "tests/run_stack.py"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from pathlib import Path; import urllib.request; assert Path('/tmp/ready').exists(); urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  dashboard:
+    build:
+      context: ./dashboard
+      target: build
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      VISTALOCK_TEST_WRITES: "true"
+      GATESENSE_API: http://db:8000
+    command: ["npm", "run", "test:e2e"]

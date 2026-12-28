@@ -1,14 +1,13 @@
 services:
   db:
     image: postgres:16
-    container_name: vistalock-db
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-gatesense}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gatesense_dev}
       POSTGRES_DB: ${POSTGRES_DB:-vistalock}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       # Runs once, on first start of an empty volume, in filename order
@@ -24,28 +23,66 @@ services:
   api:
     build:
       context: ./backend
-    container_name: vistalock-api
+    command: ["sh", "-c", "python -m app.initialize && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"]
     restart: unless-stopped
     environment:
+      VIDEO_WORKER_URL: http://recognition:8090
+      VISTALOCK_DEMO: ${VISTALOCK_DEMO:-true}
       DATABASE_URL: postgresql://${POSTGRES_USER:-gatesense}:${POSTGRES_PASSWORD:-gatesense_dev}@db:5432/${POSTGRES_DB:-vistalock}
-      SECRET_KEY: ${SECRET_KEY:-dev-secret-change-me}
+      SECRET_KEY: ${SECRET_KEY:-vistalock-local-dev-secret-change-before-deploy-32bytes}
       CV_API_KEY: ${CV_API_KEY:-dev-cv-key}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
+    networks: [default, vision]
     depends_on:
       db:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  recognition:
+    build: ./cv
+    restart: unless-stopped
+    networks: [vision]
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=4)"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 90s
 
   dashboard:
     build:
       context: ./dashboard
-    container_name: vistalock-dashboard
+      args:
+        VITE_DEMO: ${VISTALOCK_DEMO:-true}
     restart: unless-stopped
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:80"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
 
 volumes:
   pgdata:
+
+networks:
+  vision:
+    internal: true

@@ -2,13 +2,15 @@
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
 import time
 from datetime import datetime, timedelta
+from http.client import HTTPException
 from pathlib import Path
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import UUID
 
@@ -27,24 +29,37 @@ def build_payloads(input_path, site_id, gate_id, video_start):
                 continue
             try:
                 record = json.loads(line)
-                plate = re.sub(r"[^A-Z0-9]", "", str(record["plate"]).upper())
+                if not isinstance(record, dict):
+                    raise ValueError("expected a JSON object")
+                if record.get("sent") is True:
+                    continue
+                if not isinstance(record["plate"], str):
+                    raise ValueError("plate must be a string")
+                plate = re.sub(r"[^A-Z0-9]", "", record["plate"].upper())
                 if not 4 <= len(plate) <= 12:
                     raise ValueError("plate must contain 4–12 letters/digits")
                 offset = float(record["first_seen_s"])
                 confidence = float(record["best_conf"])
-                if offset < 0:
-                    raise ValueError("first_seen_s cannot be negative")
+                if not math.isfinite(offset) or offset < 0:
+                    raise ValueError("first_seen_s must be finite and nonnegative")
                 if not 0 <= confidence <= 1:
                     raise ValueError("best_conf must be between 0 and 1")
+                if record.get("image") is not None and not isinstance(record["image"], str):
+                    raise ValueError("image must be a path or null")
+                if record.get("site_id", site_id) != site_id or record.get("gate_id", gate_id) != gate_id:
+                    raise ValueError("site or gate does not match the original capture")
+                captured_at = video_start + timedelta(seconds=offset)
+                if "captured_at" in record and datetime.fromisoformat(record["captured_at"]) != captured_at:
+                    raise ValueError("--video-start does not match the original capture")
                 payloads.append({
                     "site_id": site_id,
                     "gate_id": gate_id,
                     "plate": plate,
                     "confidence": confidence,
-                    "captured_at": (video_start + timedelta(seconds=offset)).isoformat(),
+                    "captured_at": captured_at.isoformat(),
                     "image": record.get("image"),
                 })
-            except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+            except (KeyError, OverflowError, TypeError, ValueError) as exc:
                 errors.append(f"line {line_number}: {exc}")
     return payloads, errors
 
@@ -57,7 +72,32 @@ def post_detection(api_url, api_key, payload, timeout):
         method="POST",
     )
     with urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+        result = json.loads(response.read().decode("utf-8"))
+        if (not isinstance(result, dict) or result.get("decision") not in ("allow", "deny", "flag", "ignore")
+                or not result.get("reason")):
+            raise ValueError("Invalid detection response from API")
+        return result
+
+
+class DeliveryError(Exception):
+    """The API did not confirm a decision for this detection."""
+
+
+def deliver(api_url, api_key, payload, timeout, retries):
+    """Retry temporary failures with the same capture timestamp for API deduplication."""
+    for attempt in range(retries + 1):
+        try:
+            return post_detection(api_url, api_key, payload, timeout)
+        except HTTPError as exc:
+            exc.close()
+            error = f"HTTP {exc.code}: {exc.reason}"
+            if exc.code not in {408, 429, 500, 502, 503, 504}:
+                raise DeliveryError(error) from exc
+        except (OSError, HTTPException, ValueError) as exc:
+            error = str(exc)
+        if attempt == retries:
+            raise DeliveryError(f"{error} after {attempt + 1} attempt(s)")
+        time.sleep(2 ** min(attempt, 2))
 
 
 def main():
@@ -84,7 +124,7 @@ def main():
         video_start = datetime.fromisoformat(args.video_start)
         if video_start.tzinfo is None or video_start.utcoffset() is None:
             raise ValueError("--video-start must include a timezone offset")
-        if args.timeout <= 0 or args.retries < 0:
+        if not math.isfinite(args.timeout) or args.timeout <= 0 or args.retries < 0:
             raise ValueError("timeout must be positive and retries cannot be negative")
     except ValueError as exc:
         parser.error(str(exc))
@@ -115,19 +155,12 @@ def main():
 
     sent = 0
     for number, payload in enumerate(payloads, 1):
-        for attempt in range(args.retries + 1):
-            try:
-                result = post_detection(args.api_url, api_key, payload, args.timeout)
-                sent += 1
-                print(f"{number}/{len(payloads)} {payload['plate']}: {result['decision']} ({result['reason']})")
-                break
-            except HTTPError as exc:
-                detail = exc.read().decode("utf-8", errors="replace")
-                raise SystemExit(f"API rejected record {number} (HTTP {exc.code}): {detail}") from None
-            except (URLError, TimeoutError, OSError) as exc:
-                if attempt >= args.retries:
-                    raise SystemExit(f"Could not send record {number} after {attempt + 1} attempt(s): {exc}") from None
-                time.sleep(min(2 ** attempt, 4))
+        try:
+            result = deliver(args.api_url, api_key, payload, args.timeout, args.retries)
+        except DeliveryError as exc:
+            raise SystemExit(f"Could not send record {number}: {exc}") from None
+        sent += 1
+        print(f"{number}/{len(payloads)} {payload['plate']}: {result['decision']} ({result['reason']})")
     print(f"Uploaded {sent} detection(s) to {args.api_url.rstrip('/')}/detections")
 
 

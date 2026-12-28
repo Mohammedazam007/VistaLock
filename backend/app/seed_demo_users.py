@@ -17,6 +17,16 @@ DEMO_USERS = (
 )
 
 
+def seed_missing(conn):
+    for email, password, role, unit, full_name in DEMO_USERS:
+        conn.execute(
+            """INSERT INTO users (site_id, email, password_hash, role, unit, full_name)
+               VALUES (%s, %s, %s, %s, %s, %s)
+               ON CONFLICT (email) DO NOTHING""",
+            (SITE_ID, email, hash_password(password), role, unit, full_name),
+        )
+
+
 def main():
     with psycopg.connect(DATABASE_URL) as conn:
         for email, password, role, unit, full_name in DEMO_USERS:

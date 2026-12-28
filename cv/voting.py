@@ -1,8 +1,7 @@
 """Frame voting: one blurry frame must not produce a wrong plate.
  
-Reads for the same vehicle arrive over several frames. A session ends when no read has
-arrived for `gap` seconds; the plate with the most confidence-weighted votes wins.
-v1 assumes one vehicle at a time per camera lane (use --roi to restrict to the lane).
+Each tracked box has its own votes. A session ends when no read has arrived for
+`gap` seconds. The plate with the most confidence-weighted votes wins.
 """
 from dataclasses import dataclass, replace
  
@@ -21,36 +20,66 @@ class VotedPlate:
  
 class PlateVoter:
     def __init__(self, gap: float = 2.0, min_votes: int = 2, min_share: float = 0.5,
-                 fuzzy_variants: bool = False):
+                 fuzzy_variants: bool = False, live: bool = False):
         self.gap = gap
         self.min_votes = min_votes
         self.min_share = min_share
         self.fuzzy_variants = fuzzy_variants
-        self._reads = []  # (plate, conf, ts)
+        self.live = live
+        self._reset()
+
+    def _reset(self):
+        # A stationary car may stay in view all day. Keep totals, not every frame.
+        self._weight = {}
+        self._count = {}
+        self._best = {}
+        self._first_seen = self._last_seen = None
+        self.reported = False
+
+    @property
+    def plates(self):
+        return self._weight.keys()
  
     def add(self, plate: str, conf: float, ts: float):
-        """Add a read. Returns a VotedPlate if this read started a new session and the
-        previous one is now final and accepted, otherwise None."""
+        """Emit at most once per session, even if a car stops in view of a live camera."""
         finished = self.tick(ts)
-        self._reads.append((plate, conf, ts))
+        self._last_seen = ts
+        if self.reported:
+            return None
+        if self._first_seen is None:
+            self._first_seen = ts
+        self._weight[plate] = self._weight.get(plate, 0.0) + conf
+        self._count[plate] = self._count.get(plate, 0) + 1
+        self._best[plate] = max(self._best.get(plate, 0.0), conf)
+        if self.live and ts - self._first_seen >= self.gap:
+            # Don't wait for a vehicle at a closed barrier to leave before checking access.
+            # Early reports require at least three exact reads with a strong majority.
+            if (self._count[plate] >= max(self.min_votes, 3)
+                    and self._weight[plate] >= 0.80 * sum(self._weight.values())):
+                finished = self._consensus()
+                self.reported = finished is not None
         return finished
  
     def tick(self, ts: float):
         """Call with the current time on every frame so sessions close even with no reads."""
-        if self._reads and ts - self._reads[-1][2] > self.gap:
+        if self._last_seen is not None and ts - self._last_seen > self.gap:
             return self._finalize()
         return None
  
     def flush(self):
-        return self._finalize() if self._reads else None
+        return self._finalize() if self._weight else None
  
     def _finalize(self):
-        reads, self._reads = self._reads, []
-        weight, count, best = {}, {}, {}
-        for plate, conf, _ in reads:
-            weight[plate] = weight.get(plate, 0.0) + conf
-            count[plate] = count.get(plate, 0) + 1
-            best[plate] = max(best.get(plate, 0.0), conf)
+        result = None if self.reported else self._consensus()
+        self._reset()
+        return result
+
+    def _consensus(self):
+        weight, count, best = self._weight, self._count, self._best
+        first, last = self._first_seen, self._last_seen
+        total = sum(weight.values())
+        if total <= 0:
+            return None
         winner = max(weight, key=lambda p: (weight[p], count[p]))
         similar = {
             plate for plate in weight
@@ -58,24 +87,28 @@ class PlateVoter:
         }
         similar.add(winner)
         cluster_weight = sum(weight[plate] for plate in similar)
-        share = cluster_weight / sum(weight.values())
+        share = cluster_weight / total
         if count[winner] < self.min_votes or share < self.min_share:
             return None
-        times = [t for _, _, t in reads]
-        return VotedPlate(winner, count[winner], len(reads), round(share, 3),
-                          min(times), max(times), round(best[winner], 3))
+        return VotedPlate(winner, count[winner], sum(count.values()), round(share, 3),
+                          first, last, round(best[winner], 3))
 
 
 class TrackVoteManager:
     """Keep independent OCR consensus clusters within each tracked plate box."""
 
-    def __init__(self, gap: float = 2.0, min_votes: int = 2, min_share: float = 0.5):
+    def __init__(self, gap: float = 2.0, min_votes: int = 2, min_share: float = 0.5,
+                 live: bool = False):
         self.gap = gap
         self.min_votes = min_votes
         self.min_share = min_share
+        self.live = live
         self._voters = {}
         self._last_seen = {}
-        self._plates = {}
+
+    def needs_crop(self, track_id: int, plate: str) -> bool:
+        voter = self._voters.get(track_id)
+        return voter is not None and not voter.reported and plate in voter.plates
 
     @staticmethod
     def _same_plate_hypothesis(a: str, b: str, max_edits: int = 2) -> bool:
@@ -100,23 +133,19 @@ class TrackVoteManager:
         """Add a read to its physical-track session and return completed sessions."""
         finished = self.tick(ts)
         voter = self._voters.get(track_id)
-        hypotheses = self._plates.get(track_id, [])
         if voter is not None and not any(
             self._same_plate_hypothesis(plate, previous, max_edits=3)
-            for previous in hypotheses
+            for previous in voter.plates
         ):
             result = voter.flush()
             if result is not None:
                 finished.append(replace(result, track_id=track_id))
             voter = None
-            hypotheses = []
         if voter is None:
             voter = self._voters[track_id] = PlateVoter(
                 gap=self.gap, min_votes=self.min_votes, min_share=self.min_share,
-                fuzzy_variants=True,
+                fuzzy_variants=True, live=self.live,
             )
-            self._plates[track_id] = hypotheses
-        hypotheses.append(plate)
         result = voter.add(plate, conf, ts)
         if result is not None:
             finished.append(replace(result, track_id=track_id))
@@ -130,7 +159,6 @@ class TrackVoteManager:
             if ts - last_seen > self.gap:
                 result = self._voters.pop(track_id).flush()
                 self._last_seen.pop(track_id)
-                self._plates.pop(track_id)
                 if result is not None:
                     finished.append(replace(result, track_id=track_id))
         return finished
@@ -144,12 +172,11 @@ class TrackVoteManager:
                 finished.append(replace(result, track_id=track_id))
         self._voters.clear()
         self._last_seen.clear()
-        self._plates.clear()
         return finished
 
 
 class PlateBoxTracker:
-    """Associate nearby plate boxes across sampled frames using IoU only."""
+    """Associate plate boxes using IoU with a proximity fallback for fast motion."""
 
     def __init__(self, max_age: float = 1.0, min_iou: float = 0.4):
         self.max_age = max_age

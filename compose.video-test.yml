@@ -1,0 +1,32 @@
+# Optional full recognition run. Combine only with compose.test.yml.
+services:
+  db:
+    networks:
+      default:
+        aliases: [api]
+      vision: {}
+  api:
+    environment:
+      VIDEO_WORKER_URL: http://recognition:8090
+    depends_on:
+      recognition:
+        condition: service_healthy
+  recognition:
+    extends:
+      file: docker-compose.yml
+      service: recognition
+    restart: "no"
+  preview:
+    profiles: [preview]
+    build:
+      context: ./dashboard
+      args:
+        VITE_DEMO: "true"
+    ports:
+      - "127.0.0.1:5174:80"
+    depends_on:
+      api:
+        condition: service_healthy
+networks:
+  vision:
+    internal: true
